@@ -71,7 +71,8 @@ object LogTestUtils {
                       fileDeleteDelayMs: Long = ServerLogConfigs.LOG_DELETE_DELAY_MS_DEFAULT,
                       remoteLogStorageEnable: Boolean = LogConfig.DEFAULT_REMOTE_STORAGE_ENABLE,
                       remoteLogCopyDisable: Boolean = DEFAULT_REMOTE_LOG_COPY_DISABLE_CONFIG,
-                      remoteLogDeleteOnDisable: Boolean = DEFAULT_REMOTE_LOG_DELETE_ON_DISABLE_CONFIG): LogConfig = {
+                      remoteLogDeleteOnDisable: Boolean = DEFAULT_REMOTE_LOG_DELETE_ON_DISABLE_CONFIG,
+                      maxDecompressedMessageBytes: Int = LogConfig.DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES): LogConfig = {
     val logProps = new Properties()
     logProps.put(TopicConfig.SEGMENT_MS_CONFIG, segmentMs: java.lang.Long)
     logProps.put(TopicConfig.SEGMENT_BYTES_CONFIG, segmentBytes: Integer)
@@ -82,6 +83,7 @@ object LogTestUtils {
     logProps.put(TopicConfig.SEGMENT_JITTER_MS_CONFIG, segmentJitterMs: java.lang.Long)
     logProps.put(TopicConfig.CLEANUP_POLICY_CONFIG, cleanupPolicy)
     logProps.put(TopicConfig.MAX_MESSAGE_BYTES_CONFIG, maxMessageBytes: Integer)
+    logProps.put(TopicConfig.MAX_DECOMPRESSED_MESSAGE_BYTES_CONFIG, maxDecompressedMessageBytes: Integer)
     logProps.put(TopicConfig.INDEX_INTERVAL_BYTES_CONFIG, indexIntervalBytes: Integer)
     logProps.put(TopicConfig.SEGMENT_INDEX_BYTES_CONFIG, segmentIndexBytes: Integer)
     logProps.put(TopicConfig.FILE_DELETE_DELAY_MS_CONFIG, fileDeleteDelayMs: java.lang.Long)
@@ -89,6 +91,27 @@ object LogTestUtils {
     logProps.put(TopicConfig.REMOTE_LOG_COPY_DISABLE_CONFIG, remoteLogCopyDisable: java.lang.Boolean)
     logProps.put(TopicConfig.REMOTE_LOG_DELETE_ON_DISABLE_CONFIG, remoteLogDeleteOnDisable: java.lang.Boolean)
     new LogConfig(logProps)
+  }
+
+  def createLogConfig(segmentMs: Long,
+                      segmentBytes: Int,
+                      retentionMs: Long,
+                      localRetentionMs: Long,
+                      retentionBytes: Long,
+                      localRetentionBytes: Long,
+                      segmentJitterMs: Long,
+                      cleanupPolicy: String,
+                      maxMessageBytes: Int,
+                      indexIntervalBytes: Int,
+                      segmentIndexBytes: Int,
+                      fileDeleteDelayMs: Long,
+                      remoteLogStorageEnable: Boolean,
+                      remoteLogCopyDisable: Boolean,
+                      remoteLogDeleteOnDisable: Boolean): LogConfig = {
+    createLogConfig(segmentMs, segmentBytes, retentionMs, localRetentionMs, retentionBytes, localRetentionBytes,
+      segmentJitterMs, cleanupPolicy, maxMessageBytes, indexIntervalBytes, segmentIndexBytes, fileDeleteDelayMs,
+      remoteLogStorageEnable, remoteLogCopyDisable, remoteLogDeleteOnDisable,
+      LogConfig.DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES)
   }
 
   def createLog(dir: File,
