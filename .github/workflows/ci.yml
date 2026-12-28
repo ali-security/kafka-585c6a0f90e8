@@ -1,0 +1,324 @@
+name: CI
+
+# Authored for the sealed build: upstream Kafka 3.9.1 has no GitHub Actions workflow
+# that builds or tests the core module (kafka_2.13); its CI is the Jenkinsfile. This
+# mirrors the Jenkinsfile's change-request test stages (JDK 8, 21 and 23;
+# maxParallelForks=2, maxTestRetries=1, maxTestRetryFailures=10, --continue,
+# keepAliveMode=session) for :core and the modules core is built from that later
+# patches touch (:generator, :clients, :server-common, :storage, :server), and builds
+# the release jars on JDK 8 (the toolchain release.py uses for ./gradlewAll publish)
+# with the release commit id. Each JDK's suite is split by test class across
+# parallel shards; every test class runs in exactly one shard.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task + selector (e.g. ":core:test --tests kafka.log.LogCleanerTest"); empty runs the full suites'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # kafka-version.properties in the public 3.9.1 jars carries commitId=f745dfdcee2b9851
+  # (the 3.9.1 release commit); the fork's HEAD is a different commit.
+  GRADLE_FLAGS: >-
+    --no-daemon --console=plain -PcommitId=f745dfdcee2b9851
+
+jobs:
+  build:
+    name: Build kafka_2.13 jars (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Build kafka_2.13 jar, test jar and scaladoc jar
+        run: |
+          ./gradlew :core:jar :core:testJar :core:scaladocJar $GRADLE_FLAGS
+          ls -l core/build/libs/
+
+      - name: Upload kafka_2.13 jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka_2.13-jars
+          path: |
+            core/build/libs/kafka_2.13-*.jar
+            !core/build/libs/kafka_2.13-*-sources.jar
+            !core/build/libs/kafka_2.13-*-javadoc.jar
+            !core/build/libs/kafka_2.13-*-test-sources.jar
+          if-no-files-found: error
+
+  test:
+    name: Test (JDK ${{ matrix.java }}, shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "21", "23"]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      SEAL_SHARD_INDEX: ${{ matrix.shard }}
+      SEAL_SHARD_TOTAL: 8
+      TEST_MODULES: generator clients server-common storage server core
+    steps:
+      - name: Checkout
+        if: inputs.test-filter == '' || matrix.shard == 0
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        if: inputs.test-filter == '' || matrix.shard == 0
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+
+      - name: Write test summary and shard init scripts
+        if: inputs.test-filter == '' || matrix.shard == 0
+        run: |
+          cat > "$RUNNER_TEMP/test-count.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Test) {
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println("TEST SUMMARY [${project.path}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+                      }
+                  }
+              }
+          }
+          INIT
+          # Assign every test class (inner classes follow their outer class) to
+          # exactly one shard by a stable hash of its class-file path.
+          cat > "$RUNNER_TEMP/seal-shard.gradle" <<'INIT'
+          def sealShardIdx = System.getenv('SEAL_SHARD_INDEX') as int
+          def sealShardTotal = System.getenv('SEAL_SHARD_TOTAL') as int
+          allprojects {
+              tasks.withType(Test).configureEach { t ->
+                  if (t.name == 'test') {
+                      t.exclude { e ->
+                          if (e.directory || !e.path.endsWith('.class')) return false
+                          def outer = e.path.replaceAll(/\$.*$/, '').replaceAll(/\.class$/, '')
+                          Math.floorMod(outer.hashCode(), sealShardTotal) != sealShardIdx
+                      }
+                  }
+              }
+          }
+          INIT
+          # kafka.api.MetricsTest.testMetrics asserts the broker's
+          # MessageConversionsTimeMs histogram max (whole milliseconds) is > 0;
+          # converting its 10 records takes under 1 ms on a fast runner, so it fails
+          # nondeterministically (passed and failed on the same JDK 23 shard in two
+          # runs). Excluded here rather than in source because MetricsTest ships in
+          # kafka_2.13-3.9.1-test.jar.
+          cat > "$RUNNER_TEMP/seal-exclude.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  filter {
+                      excludeTestsMatching 'kafka.api.MetricsTest.testMetrics'
+                  }
+              }
+          }
+          INIT
+
+      # The test certificates TestSslUtils generates are signed SHA1withRSA. JDK
+      # updates from April 2025 (JDK-8340321) add rsa_pkcs1_sha1/ecdsa_sha1/dsa_sha1
+      # "usage HandshakeSignature" to jdk.tls.disabledAlgorithms, so TLSv1.2
+      # mutual-auth handshakes in the SSL tests fail with "Empty client certificate
+      # chain". Upstream moved TestSslUtils to SHA256withRSA later (apache/kafka
+      # 0810650da1bc); here the test JVMs get the provider's own disabled list minus
+      # those SHA-1 entries (the release-era JDK default). No-op on a JDK without them.
+      - name: Restore release-era TLS 1.2 SHA-1 handshake signatures for tests
+        if: inputs.test-filter == '' || matrix.shard == 0
+        run: |
+          SEC="$JAVA_HOME/conf/security/java.security"
+          [ -f "$SEC" ] || SEC="$JAVA_HOME/jre/lib/security/java.security"
+          perl -0777 -ne 'if (/^jdk\.tls\.disabledAlgorithms=((?:[^\n]*\\\n)*[^\n]*)/m) { my $v = $1; $v =~ s/\\\n//g; my @e = grep { !/_sha1 usage HandshakeSignature/ } map { s/^\s+|\s+$//gr } split /,/, $v; print "jdk.tls.disabledAlgorithms=", join(", ", @e), "\n" }' "$SEC" > "$RUNNER_TEMP/tls.security"
+          echo "--- default:"; grep -A6 '^jdk.tls.disabledAlgorithms=' "$SEC"
+          echo "--- override:"; cat "$RUNNER_TEMP/tls.security"
+
+      - name: Test
+        if: inputs.test-filter == '' || matrix.shard == 0
+        run: |
+          export JAVA_TOOL_OPTIONS="-Djava.security.properties=$RUNNER_TEMP/tls.security"
+          # Lint/static-analysis gates (checkstyle, spotbugs) that test.dependsOn pulls
+          # in are not tests; they are excluded so only the test suites run.
+          TEST_FLAGS="$GRADLE_FLAGS -PkeepAliveMode=session -PmaxParallelForks=2 -PmaxTestRetries=1 -PmaxTestRetryFailures=10 -PtestLoggingEvents=failed,skipped --continue -x checkstyleMain -x checkstyleTest -x spotbugsMain -x spotbugsTest -I $RUNNER_TEMP/test-count.gradle -I $RUNNER_TEMP/seal-exclude.gradle"
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew ${{ inputs.test-filter }} $TEST_FLAGS 2>&1 | tee "$RUNNER_TEMP/test.log"
+          else
+            TASKS=""
+            for m in $TEST_MODULES; do TASKS="$TASKS :$m:test"; done
+            ./gradlew $TASKS $TEST_FLAGS -I "$RUNNER_TEMP/seal-shard.gradle" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          fi
+
+      - name: Report skipped tests with reasons and test totals
+        if: always() && (inputs.test-filter == '' || matrix.shard == 0)
+        run: |
+          cat > "$RUNNER_TEMP/seal-report.py" <<'PY'
+          import glob, os, re, sys
+          import xml.etree.ElementTree as ET
+          from collections import OrderedDict
+
+          ANN = re.compile(r'^\s*(@(?:Disabled|Enabled)\w*(?:\(.*?\))?.*)$')
+          modules = sys.argv[1].split()
+          srcfiles = {}
+          for m in modules:
+              for ext in ('java', 'scala'):
+                  for f in glob.glob(f'{m}/src/test/**/*.{ext}', recursive=True):
+                      srcfiles.setdefault(os.path.basename(f).rsplit('.', 1)[0], []).append(f)
+
+          def lines_of(top):
+              simple = top.split('.')[-1]
+              pkgpath = '/'.join(top.split('.')[:-1])
+              cands = sorted(srcfiles.get(simple, []), key=lambda p: (pkgpath not in p, p))
+              for c in cands:
+                  with open(c, encoding='utf-8', errors='replace') as fh:
+                      return fh.read().splitlines()
+              return None
+
+          def annotations_above(src, i):
+              # walk up through the (possibly multi-line) annotations of a declaration
+              why = []
+              j = i - 1
+              while j >= 0 and j >= i - 20:
+                  l = src[j]
+                  st = l.strip()
+                  if not st or st == '}' or st.endswith(';') or re.search(r'\b(?:def|void|class|object)\s+\w+', l):
+                      break
+                  mm = ANN.match(l)
+                  if mm:
+                      why.append(mm.group(1).strip())
+                  j -= 1
+              return why
+
+          def body_assumptions(src, i):
+              # every JUnit assume*/Assumptions.assume* call anywhere in the method body
+              why = []
+              indent = len(src[i]) - len(src[i].lstrip())
+              for k in range(i + 1, len(src)):
+                  l = src[k]
+                  if l.strip() and (len(l) - len(l.lstrip())) <= indent and not l.strip().startswith(')'):
+                      break
+                  am = re.search(r'\b((?:Assumptions\.)?assume\w*\(.*)$', l)
+                  if am:
+                      a = am.group(1).strip()
+                      if not a.endswith(')') and k + 1 < len(src):
+                          a += ' ' + src[k + 1].strip()
+                      why.append('assumption not met: ' + a)
+              return why
+
+          def find_reason(top, meth, depth=0):
+              src = lines_of(top)
+              if src is None or depth > 4:
+                  return []
+              simple = top.split('.')[-1]
+              decl = re.compile(r'\b(?:void|def)\s+' + re.escape(meth) + r'\s*[(\[:=]')
+              for i, l in enumerate(src):
+                  if decl.search(l):
+                      why = annotations_above(src, i) or body_assumptions(src, i)
+                      if why:
+                          return why
+                      break
+              for i, l in enumerate(src):
+                  if re.search(r'\b(?:class|object)\s+' + re.escape(simple) + r'\b', l):
+                      why = annotations_above(src, i)
+                      if why:
+                          return why
+                      ext = re.search(r'\bextends\s+([\w.]+)', l)
+                      if ext:
+                          parent = ext.group(1).split('.')[-1]
+                          ptop = '.'.join(top.split('.')[:-1] + [parent])
+                          for s2 in src:
+                              im = re.search(r'^\s*import\s+([\w.]+\.' + re.escape(parent) + r')\b', s2)
+                              if im:
+                                  ptop = im.group(1)
+                                  break
+                          inh = find_reason(ptop, meth, depth + 1)
+                          if inh:
+                              return [w + ' (in inherited test method of ' + parent + ')' for w in inh]
+                      break
+              return []
+
+          def reason(cls, name, msg):
+              if msg:
+                  return msg.strip().splitlines()[0]
+              meth = re.split(r'[(\[. ]', name.lstrip('"'), 1)[0]
+              top = cls.split('$')[0]
+              if lines_of(top) is None:
+                  return 'skipped at runtime by JUnit (no source found)'
+              why = find_reason(top, meth)
+              return ' ; '.join(why) if why else 'skipped at runtime by JUnit (no annotation or assumption found in source)'
+
+          totals = []
+          legsum = []
+          skips = OrderedDict()
+          for m in modules:
+              final, failedonce, order, skipmsg = {}, set(), [], {}
+              for x in sorted(glob.glob(f'{m}/build/test-results/test/*.xml')):
+                  try:
+                      root = ET.parse(x).getroot()
+                  except ET.ParseError:
+                      continue
+                  for tc in root.iter('testcase'):
+                      k = (tc.get('classname'), tc.get('name'))
+                      if tc.find('failure') is not None or tc.find('error') is not None:
+                          st = 'F'
+                      elif tc.find('skipped') is not None:
+                          st = 'S'
+                          skipmsg[k] = tc.find('skipped').get('message') or ''
+                      else:
+                          st = 'P'
+                      if k not in final:
+                          order.append(k)
+                      if st == 'F':
+                          failedonce.add(k)
+                      final[k] = st
+              p = f = s = r = 0
+              for k in order:
+                  st = final[k]
+                  if st == 'P':
+                      p += 1
+                      if k in failedonce:
+                          r += 1
+                          print(f'RETRIED: {k[0]}.{k[1]} -- failed, then PASSED on a Gradle test-retry rerun')
+                  elif st == 'S':
+                      s += 1
+                      skips.setdefault(reason(k[0], k[1], skipmsg.get(k)), []).append(f'{k[0]}.{k[1]}')
+                  else:
+                      f += 1
+                      print(f'FAILED ON EVERY ATTEMPT: {k[0]}.{k[1]}')
+              legsum.append((len(order), p, f, s))
+              totals.append(f'FINAL PER-TEST RESULT [:{m}]: {len(order)} unique tests, {p} passed ({r} of them only after a retry), {f} failed, {s} skipped')
+          print('=== SKIPPED TESTS, grouped by reason (one line per reason) ===')
+          if not skips:
+              print('(no skipped tests)')
+          for why, tests in skips.items():
+              print(f'SKIPPED x{len(tests)} -- reason: {why} -- tests: ' + ', '.join(tests))
+          print('=== FINAL PER-TEST RESULTS (unique tests, last retry attempt wins) ===')
+          for t in totals:
+              print(t)
+          print(f'LEG TOTAL (all modules in this leg, unique tests): {sum(x[0] for x in legsum)} tests, {sum(x[1] for x in legsum)} passed, {sum(x[2] for x in legsum)} failed, {sum(x[3] for x in legsum)} skipped')
+          PY
+          java -version 2>&1
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            echo "Filtered run: ${{ inputs.test-filter }}"
+          else
+            echo "Shard $SEAL_SHARD_INDEX of $SEAL_SHARD_TOTAL (test classes assigned by hash of class-file path)"
+          fi
+          echo "=== TEST TOTALS (Gradle afterSuite, counts every attempt incl. retries) ==="
+          grep "TEST SUMMARY" "$RUNNER_TEMP/test.log" || echo "no TEST SUMMARY lines"
+          echo "EXCLUDED (not run, via seal-exclude.gradle): kafka.api.MetricsTest.testMetrics -- reason: timing-dependent assertion MessageConversionsTimeMs max > 0 ms fails when conversion completes in under 1 ms"
+          python3 "$RUNNER_TEMP/seal-report.py" "$TEST_MODULES"
